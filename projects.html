@@ -196,6 +196,7 @@
           attempt++;
           return fetch(TODOS_URL + (query || ""), {
             method: method,
+            signal: method === "GET" && AbortSignal.timeout ? AbortSignal.timeout(6500) : undefined,
             headers: headers,
             body: body ? JSON.stringify(body) : undefined
           }).then(function (res) {
@@ -243,15 +244,19 @@
       }
 
       function dbUpdate(id, patch) {
+        if (String(id).startsWith("tmp-")) return editPending(id, patch);
         return dbRequest("PATCH", "?id=eq." + encodeURIComponent(id), patch);
       }
 
       function dbDelete(id) {
+        if (String(id).startsWith("tmp-")) return editPending(id, null);
         return dbRequest("DELETE", "?id=eq." + encodeURIComponent(id));
       }
 
       /* ===== Offline queue ===== */
-      var PENDING_KEY = "todo.pendingOps";
+      var PENDING_KEY = "final_e-portfolio.todo.pendingOps";
+      var offline = false;
+      var syncing = false;
       function getPending() {
         try {
           var raw = localStorage.getItem(PENDING_KEY);
@@ -266,17 +271,30 @@
         q.push(op);
         setPending(q);
       }
-      function dequeue(index) {
+      function editPending(id, patch) {
         var q = getPending();
-        q.splice(index, 1);
+        var index = q.findIndex(function (op) { return op.type === "insert" && op.task.id === id; });
+        if (index < 0 || syncing) return Promise.reject(new Error("Task is syncing"));
+        if (!patch) q.splice(index, 1);
+        else {
+          if ("task" in patch) q[index].task.text = patch.task;
+          if ("done" in patch) q[index].task.done = patch.done;
+        }
         setPending(q);
+        return Promise.resolve();
+      }
+      function restorePending() {
+        getPending().forEach(function (op) {
+          if (op.type === "insert" && !tasks.some(function (t) { return t.id === op.task.id; })) {
+            tasks.push(Object.assign({}, op.task, { _pending: true }));
+          }
+        });
       }
       function syncPending() {
         var q = getPending();
-        if (!q.length) return Promise.resolve();
-        var remaining = [];
+        if (!q.length || syncing) return Promise.resolve();
+        syncing = true;
         var insertTasks = [];
-        var insertItems = [];
         var promises = [];
         q.forEach(function (op, idx) {
           if (op.type === "insert") {
@@ -319,7 +337,7 @@
           flat.forEach(function (res) {
             if (res.ok && res.saved) {
               var localIdx = tasks.findIndex(function (t) {
-                return t._pending && t.date === res.saved.date && t.text === res.saved.text && t.priority === res.saved.priority;
+                return t._pending && t.id === q[res.idx].task.id;
               });
               if (localIdx !== -1) {
                 tasks[localIdx].id = res.saved.id;
@@ -328,9 +346,11 @@
             }
           });
           var failed = flat.filter(function (r) { return !r.ok; }).map(function (r) { return q[r.idx]; });
-          setPending(failed);
-          return failed.length;
-        });
+          var pending = failed.concat(getPending().slice(q.length));
+          setPending(pending);
+          if (!pending.length) offline = false;
+          return pending.length;
+        }).finally(function () { syncing = false; });
       }
 
       /* ===== Date helpers ===== */
@@ -565,7 +585,7 @@
         var trimmed = (text || "").trim();
         if (!trimmed || !selectedDate) return;
         var temp = {
-          id: "tmp-" + (++tempIdCounter),
+          id: "tmp-" + Date.now() + "-" + (++tempIdCounter),
           text: trimmed,
           date: isoDate(selectedDate),
           priority: selectedPriority,
@@ -576,6 +596,13 @@
         todoInput.value = "";
         todoInput.focus();
         showStatus("");
+        function queueInsert() {
+          temp._pending = true;
+          enqueue({ type: "insert", task: Object.assign({}, temp) });
+          renderTasks();
+          showStatus("Saved locally — will sync when online.");
+        }
+        if (offline) { queueInsert(); return; }
         dbInsert(temp).then(function (saved) {
           var i = tasks.findIndex(function (x) { return x.id === temp.id; });
           if (i !== -1) {
@@ -584,10 +611,7 @@
           }
           renderTasks();
         }).catch(function (e) {
-          temp._pending = true;
-          enqueue({ type: "insert", task: { text: temp.text, date: temp.date, priority: temp.priority, done: temp.done } });
-          renderTasks();
-          showStatus("Saved locally — will sync when online.");
+          queueInsert();
           console.warn(e);
         });
       }
@@ -621,7 +645,7 @@
       });
 
       /* ===== One-time localStorage → Supabase migration ===== */
-      var LEGACY_KEY = "todo.tasks.v1";
+      var LEGACY_KEY = "final_e-portfolio.todo.tasks.v1";
 
       function migrateLocal() {
         var raw;
@@ -657,7 +681,8 @@
           return rows;
         });
       }).then(function (rows) {
-        tasks = rows;
+        tasks = rows.concat(tasks.filter(function (t) { return String(t.id).startsWith("tmp-"); }));
+        restorePending();
         todoEmpty.textContent = "No tasks yet. Pick a date and add one.";
         renderTasks();
         return syncPending();
@@ -669,9 +694,11 @@
         }
         renderTasks();
       }).catch(function (e) {
-        todoEmpty.textContent = "Couldn't load tasks — check your connection.";
-        showStatus("Couldn't reach Supabase.");
-        console.error(e);
+        offline = true;
+        restorePending();
+        todoEmpty.textContent = "No local tasks yet. Pick a date and add one.";
+        renderTasks();
+        showStatus("Cloud unavailable. Local changes will sync when online.");
       });
 
       window.addEventListener("online", function () {
@@ -1119,6 +1146,37 @@
         resultEl.hidden = false;
       }
 
+      // If the clock service is unreachable, resolve the time zone with the
+      // same city directory used by Weather. Intl handles daylight saving.
+      async function localTime(city) {
+        var lang = /[\u3400-\u9fff]/.test(city) ? "zh" : "en";
+        var url = "https://geocoding-api.open-meteo.com/v1/search?name=" +
+          encodeURIComponent(city) + "&count=10&language=" + lang;
+        var response = await fetch(url);
+        if (!response.ok) throw new Error("City lookup unavailable");
+        var places = (await response.json()).results || [];
+        var place = places.find(function (p) {
+          return p.timezone && /^PPL/.test(p.feature_code) &&
+            city.localeCompare(p.name, lang, { sensitivity: "base" }) === 0;
+        });
+        if (!place) return null;
+
+        var parts = new Intl.DateTimeFormat("en-GB", {
+          timeZone: place.timezone, hourCycle: "h23", weekday: "long",
+          year: "numeric", month: "2-digit", day: "2-digit",
+          hour: "2-digit", minute: "2-digit", second: "2-digit"
+        }).formatToParts(new Date());
+        var fields = {};
+        parts.forEach(function (part) { fields[part.type] = part.value; });
+        return {
+          query: [place.name, place.country].filter(Boolean).join(", "),
+          timezone: place.timezone,
+          weekday: fields.weekday,
+          datetime: [fields.year, fields.month, fields.day].join("-") + " " +
+            [fields.hour, fields.minute, fields.second].join(":")
+        };
+      }
+
       function search() {
         var city = input.value.trim();
 
@@ -1134,18 +1192,26 @@
 
         function finish() { searchBtn.disabled = false; }
 
+        var controller = new AbortController();
+        var timeout = setTimeout(function () { controller.abort(); }, 6000);
         fetch(WORLDTIME_URL + "?city=" + encodeURIComponent(city), {
+          signal: controller.signal,
           headers: { "Accept": "application/json" }
         })
           .then(function (res) {
             return res.json().catch(function () { return null; }).then(function (body) {
               if (!res.ok) {
                 var e = new Error("HTTP " + res.status);
-                e.notFound = true;
+                e.notFound = res.status === 404;
                 throw e;
               }
               return body;
             });
+          })
+          .finally(function () { clearTimeout(timeout); })
+          .catch(function (err) {
+            if (err.notFound) throw err;
+            return localTime(city);
           })
           .then(function (data) {
             finish();
