@@ -325,10 +325,11 @@
     .site-footer a:hover { color: #7cb4ff; }
 
     @media (max-width: 760px) {
+      .sim-wrap { min-height: max(525px, calc(100vh - 60px)); }
       .title-bar h1 { font-size: 15px; }
       .controls { width: 220px; top: auto; bottom: 56px; left: 8px; width: 210px; padding: 12px 14px; }
       .count-chip { top: auto; bottom: 56px; right: 8px; padding: 6px 12px; font-size: 12px; }
-      .hint { bottom: 10px; font-size: 11px; padding: 6px 14px; }
+      .hint { bottom: 10px; font-size: 11px; padding: 5px 8px; width: max-content; max-width: calc(100% - 16px); pointer-events: none; }
     }
   </style>
 </head>
@@ -336,13 +337,14 @@
   <header class="site-header">
     <nav class="nav">
       <a href="index.html" class="nav-brand">Yang<span>Zhang</span></a>
-      <button class="nav-toggle" aria-label="Toggle menu" onclick="document.getElementById('navLinks').classList.toggle('open')">
+      <button class="nav-toggle" aria-label="Toggle menu" aria-controls="navLinks" aria-expanded="false" onclick="this.setAttribute('aria-expanded', document.getElementById('navLinks').classList.toggle('open'))">
         <span></span><span></span><span></span>
       </button>
       <ul class="nav-links" id="navLinks">
         <li><a href="index.html">Home</a></li>
         <li><a href="resume.html">Resume</a></li>
         <li><a href="projects.html" class="active">Projects</a></li>
+        <li><a href="reflective-report.html">Reflective Report</a></li>
         <li><a href="contact.html">Contact Me</a></li>
       </ul>
     </nav>
